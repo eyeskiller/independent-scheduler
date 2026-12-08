@@ -1,0 +1,191 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: scheduler
+      POSTGRES_USER: scheduler
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-scheduler}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scheduler -d scheduler"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - scheduler_net
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - scheduler_net
+
+  app-1:
+    image: independent-scheduler-app:latest
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+    environment:
+      APP_NAME: "Independent Scheduler"
+      APP_ENV: local
+      APP_KEY: ${APP_KEY:?Set APP_KEY in your environment or .env}
+      APP_DEBUG: "false"
+      APP_URL: http://localhost:8080
+      APP_TIMEZONE: UTC
+      APP_NODE_ID: app-1
+      APP_VERSION: dev
+      LOG_CHANNEL: stack
+      LOG_LEVEL: info
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: scheduler
+      DB_USERNAME: scheduler
+      DB_PASSWORD: ${DB_PASSWORD:-scheduler}
+      CACHE_STORE: redis
+      SESSION_DRIVER: file
+      QUEUE_CONNECTION: database
+      REDIS_CLIENT: phpredis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      SCHEDULER_LOCK_PREFIX: "scheduler:"
+      SCHEDULER_REDIS_CONNECTION: default
+      SCHEDULER_HEARTBEAT_SECONDS: "10"
+      SCHEDULER_HEARTBEAT_STALE_AFTER: "30"
+      SCHEDULER_HEARTBEAT_OFFLINE_AFTER: "90"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "php-fpm -t >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - scheduler_net
+
+  app-2:
+    image: independent-scheduler-app:latest
+    environment:
+      APP_NAME: "Independent Scheduler"
+      APP_ENV: local
+      APP_KEY: ${APP_KEY:?Set APP_KEY in your environment or .env}
+      APP_DEBUG: "false"
+      APP_URL: http://localhost:8080
+      APP_TIMEZONE: UTC
+      APP_NODE_ID: app-2
+      APP_VERSION: dev
+      LOG_CHANNEL: stack
+      LOG_LEVEL: info
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: scheduler
+      DB_USERNAME: scheduler
+      DB_PASSWORD: ${DB_PASSWORD:-scheduler}
+      CACHE_STORE: redis
+      SESSION_DRIVER: file
+      QUEUE_CONNECTION: database
+      REDIS_CLIENT: phpredis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      SCHEDULER_LOCK_PREFIX: "scheduler:"
+      SCHEDULER_REDIS_CONNECTION: default
+      SCHEDULER_HEARTBEAT_SECONDS: "10"
+      SCHEDULER_HEARTBEAT_STALE_AFTER: "30"
+      SCHEDULER_HEARTBEAT_OFFLINE_AFTER: "90"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      app-1:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "php-fpm -t >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - scheduler_net
+
+  app-3:
+    image: independent-scheduler-app:latest
+    environment:
+      APP_NAME: "Independent Scheduler"
+      APP_ENV: local
+      APP_KEY: ${APP_KEY:?Set APP_KEY in your environment or .env}
+      APP_DEBUG: "false"
+      APP_URL: http://localhost:8080
+      APP_TIMEZONE: UTC
+      APP_NODE_ID: app-3
+      APP_VERSION: dev
+      LOG_CHANNEL: stack
+      LOG_LEVEL: info
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: scheduler
+      DB_USERNAME: scheduler
+      DB_PASSWORD: ${DB_PASSWORD:-scheduler}
+      CACHE_STORE: redis
+      SESSION_DRIVER: file
+      QUEUE_CONNECTION: database
+      REDIS_CLIENT: phpredis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      SCHEDULER_LOCK_PREFIX: "scheduler:"
+      SCHEDULER_REDIS_CONNECTION: default
+      SCHEDULER_HEARTBEAT_SECONDS: "10"
+      SCHEDULER_HEARTBEAT_STALE_AFTER: "30"
+      SCHEDULER_HEARTBEAT_OFFLINE_AFTER: "90"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      app-1:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "php-fpm -t >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - scheduler_net
+
+  nginx:
+    build:
+      context: .
+      dockerfile: docker/nginx/Dockerfile
+    depends_on:
+      - app-1
+      - app-2
+      - app-3
+    ports:
+      - "127.0.0.1:8080:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/nginx-health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks:
+      - scheduler_net
+
+networks:
+  scheduler_net:
+    driver: bridge
+
+volumes:
+  pgdata:
+  redisdata:

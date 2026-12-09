@@ -191,6 +191,7 @@ final class ScheduledJobRunner
                 'error_class' => $errorClass,
                 'error_message' => $errorMessage,
             ]);
+            throw $e;
         } finally {
             $finishedAt = new DateTimeImmutable('now', $this->utc);
             $durationMs = (int) round(($finishedAt->format('U.u') - $startedAt->format('U.u')) * 1000);

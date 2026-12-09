@@ -53,7 +53,12 @@ final class ScheduledJobRunnerTest extends TestCase
         $runner = new ScheduledJobRunner($mutex, $runs, $events, $resolver, new NullLogger, 'app-1');
         $task = new ScheduledTask('failing-job', '* * * * *', FakeFailJob::class, mutexTtlSeconds: 60);
 
-        $runner->run($task, new DateTimeImmutable('2026-12-08 10:00:00', new DateTimeZone('UTC')));
+        try {
+            $runner->run($task, new DateTimeImmutable('2026-12-08 10:00:00', new DateTimeZone('UTC')));
+            $this->fail('Expected the job exception to propagate after recording its failure.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('boom', $e->getMessage());
+        }
 
         $this->assertSame('failed', $runs->finished[0]['status']);
         $this->assertSame(\RuntimeException::class, $runs->finished[0]['errorClass']);
@@ -127,7 +132,12 @@ final class ScheduledJobRunnerTest extends TestCase
         $runner = new ScheduledJobRunner($mutex, $runs, $events, $resolver, new NullLogger, 'app-1');
         $task = new ScheduledTask('storage-failure', '* * * * *', FakeOkJob::class, mutexTtlSeconds: 60);
 
-        $runner->run($task, new DateTimeImmutable('2026-12-08 10:00:00', new DateTimeZone('UTC')));
+        try {
+            $runner->run($task, new DateTimeImmutable('2026-12-08 10:00:00', new DateTimeZone('UTC')));
+            $this->fail('Expected the persistence error to propagate.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('database unavailable', $e->getMessage());
+        }
 
         $this->assertFalse($mutex->isLocked('scheduler:overlap:storage-failure'));
         $this->assertSame('failed', $runs->finished[0]['status']);
@@ -181,7 +191,11 @@ final class ScheduledJobRunnerTest extends TestCase
         $runner = new ScheduledJobRunner($mutex, $runs, $events, $resolver, new NullLogger, 'app-1');
         $task = new ScheduledTask('lost-lease', '* * * * *', FakeHeartbeatJob::class, mutexTtlSeconds: 60);
 
-        $runner->run($task, new DateTimeImmutable('2026-12-08 10:00:00', new DateTimeZone('UTC')));
+        try {
+            $runner->run($task, new DateTimeImmutable('2026-12-08 10:00:00', new DateTimeZone('UTC')));
+            $this->fail('Expected a lost lease to propagate as a job failure.');
+        } catch (LeaseLostException) {
+        }
 
         $this->assertSame('failed', $runs->finished[0]['status']);
         $this->assertSame(LeaseLostException::class, $runs->finished[0]['errorClass']);

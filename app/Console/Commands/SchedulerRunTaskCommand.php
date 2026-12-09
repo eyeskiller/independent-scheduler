@@ -7,6 +7,7 @@ use DateTimeZone;
 use Illuminate\Console\Command;
 use Scheduler\Services\ScheduledJobRunner;
 use Scheduler\Services\TaskRegistry;
+use Throwable;
 
 class SchedulerRunTaskCommand extends Command
 {
@@ -28,7 +29,14 @@ class SchedulerRunTaskCommand extends Command
 
         foreach ($registry->all() as $task) {
             if ($task->id === $taskId) {
-                $runner->run($task, $dueAtUtc);
+                try {
+                    $runner->run($task, $dueAtUtc);
+                } catch (Throwable $e) {
+                    $this->error(sprintf('Task %s failed (%s).', $taskId, $e::class));
+
+                    return self::FAILURE;
+                }
+
                 $this->info("Task {$taskId} handled.");
 
                 return self::SUCCESS;

@@ -41,7 +41,7 @@ Laravel-specific code lives in the infrastructure/adapter layer and app glue (`a
 3. When due, the command calls `ScheduledJobRunner`.
 4. Runner claims the **execution slot lock** (`slot:{task}:{YYYYMMDDHHMM}` UTC). If not acquired => `skipped_slot`.
 5. Runner acquires **overlap lock** (`overlap:{task}`) when configured. If not acquired => `skipped_overlap`.
-6. Runner records run start, resolves and executes the job, records success/failure, then releases the overlap lock in a nested `finally`, even if run finalization fails.
+6. Runner records run start, resolves and executes the job, records success/failure, releases the overlap lock in a nested `finally`, then rethrows job failures so the Artisan process exits non-zero.
 7. Events/runs are persisted to PostgreSQL; dashboard reads DB + Redis lock keys.
 
 ### Two lock types
@@ -59,14 +59,31 @@ They are intentionally separate: slot lock answers "who owns this minute's occur
 - `MutexInterface::acquire(string $key, int $ttlSeconds): ?MutexLease` returns `null` only for contention; backend failures throw. `release(MutexLease $lease): bool` returns `false` when the lease is expired or no longer owned. `refresh(MutexLease $lease, int $ttlSeconds): ?MutexLease` returns updated lease metadata, or `null` when ownership was lost.
 - `ScheduledTask::$cronExpression` uses the five-field crontab form. Each scheduler adapter validates it with its own parser, so the shared DTO does not depend on Laravel or a cron library.
 - Slot deduplication is an at-most-once claim. A node that has claimed a slot keeps that key until expiry even if it later skips because the overlap lock is busy.
+- Job exceptions are recorded, the overlap lock is released, and then the original exception is rethrown. Automatic retries are not implemented.
 
 **Crash semantics:** if a node crashes after claiming a slot but before/during execution, that slot will not be re-executed until the slot TTL expires (at-most-once claim for that occurrence). The overlap lease expires as well. Long-running jobs can call `$context->heartbeat->heartbeat()` to renew their lease; the demo `SlowJob` does this between work chunks. If renewal fails, the heartbeat throws `LeaseLostException` and the runner records a failed run. Jobs must call heartbeat periodically to use this protection. A job that ignores a lost lease may continue doing work after another node acquires the expired lock; this mutex does not provide fencing tokens for downstream writes.
+
+### Assumptions and open questions
+
+This implementation assumes:
+
+- Schedules use standard five-field crontab expressions and run at minute precision. Task timezones are explicit or default to UTC.
+- Every node loads the same task definitions. Redis coordinates slot claims and overlap prevention; it does not provide exactly-once effects in external systems.
+- A slot is claimed at most once. A crash after claiming it, or an overlap skip, does not trigger a retry or catch-up run for that slot.
+- Job failures are persisted and cause the Artisan command to exit non-zero. There is no automatic retry policy.
+
+Questions to resolve for a production deployment:
+
+- Should failed or missed slots be retried, and how should retries be distinguished from the original scheduled occurrence?
+- Do jobs that write to external systems need idempotency keys or fencing tokens to protect against work continuing after a lease expires?
+- Is minute-level cron precision sufficient, or are seconds-level schedules required?
+- What timeout, cancellation, and alerting policies should apply to long-running or repeatedly failing jobs?
 
 ## Docker infrastructure
 
 Services:
 - `app-1`, `app-2`, `app-3` – same Laravel app image, different `APP_NODE_ID`; each runs `php-fpm` + `schedule:work` + heartbeat loop under `supervisord`.
-- `nginx` – round-robin load balancer for HTTP only (port `127.0.0.1:8080:80`), forwards `X-Real-IP`/`X-Forwarded-*`, adds `X-Node-ID`/`X-Upstream-Addr` response headers.
+- `nginx` – round-robin load balancer for HTTP only (port `127.0.0.1:8081:80` by default; override with `APP_HTTP_PORT`), forwards `X-Real-IP`/`X-Forwarded-*`, adds `X-Node-ID`/`X-Upstream-Addr` response headers.
 - `postgres` – persistent execution history/events/nodes.
 - `redis` – distributed locks only (AOF enabled, not exposed).
 
@@ -74,11 +91,18 @@ No Redis/Postgres ports are published. Dashboard is exposed only through Nginx o
 
 ## Quick start
 
+Generate the shared application key once on a fresh checkout (keep `.env` so the
+key remains stable across container restarts):
+
+```bash
+printf 'APP_KEY=base64:%s\n' "$(openssl rand -base64 32 | tr -d '\n')" > .env
+```
+
 ```bash
 docker compose up -d --build
 ```
 
-Open: http://localhost:8080
+Open: http://localhost:8081 (or the port set by `APP_HTTP_PORT`)
 
 Useful commands:
 
@@ -145,6 +169,8 @@ docker compose exec redis redis-cli ttl 'scheduler:overlap:slow-job'
 
 ```bash
 composer install
+cp .env.example .env
+php artisan key:generate
 php artisan test --testsuite=Unit
 ```
 
@@ -163,11 +189,19 @@ Or via Docker:
 
 ```bash
 docker compose up -d postgres redis
-# run tests in an app container after deps are up
-docker compose exec app-1 php artisan test
+# install dev dependencies locally first with `composer install`
+# use the container's phpredis extension and mount the host test dependencies/files
+docker compose run --rm --no-deps \
+  -v "$PWD/vendor:/var/www/html/vendor:ro" \
+  -v "$PWD/tests:/var/www/html/tests:ro" \
+  app-1 php vendor/bin/phpunit --testsuite Feature --filter RedisMutexIntegrationTest
 ```
 
-The integration test (`tests/Feature/RedisMutexIntegrationTest.php`) verifies two independent mutex clients against Redis: only one acquires a key; release allows reacquire; expired locks can be acquired; old owners cannot release a newly acquired lock. The contention check uses sequential clients, not separate operating-system processes.
+The integration test (`tests/Feature/RedisMutexIntegrationTest.php`) applies shared mutex adapter contract tests to Redis and starts two independent PHP processes behind a Redis barrier to race for the same key. It verifies exclusive acquisition, release/reacquire, refresh, expiry, and that an expired owner cannot release a newer lease.
+
+The production app image installs Composer dependencies with `--no-dev` and excludes `tests/`, so it cannot run PHPUnit directly; the Docker command above supplies the host's development dependencies and tests.
+
+The scheduler and mutex adapter contracts are reusable under `tests/Support/Contracts`; add a concrete test subclass when introducing another adapter.
 
 ### Distributed Docker verification (manual, reproducible)
 
@@ -175,7 +209,7 @@ The integration test (`tests/Feature/RedisMutexIntegrationTest.php`) verifies tw
 docker compose up -d --build
 # wait ~2 minutes for a few scheduler ticks
 docker compose ps
-curl -s http://localhost:8080/health
+curl -s http://localhost:8081/health
 # confirm 3 nodes have heartbeats
 docker compose exec postgres psql -U scheduler -d scheduler -c "select node_id,last_heartbeat_at,last_scheduler_tick_at from scheduler_nodes order by node_id;"
 # confirm slot dedupe: for a given slot there is at most one non-skipped_slot execution per task

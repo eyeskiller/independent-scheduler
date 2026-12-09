@@ -5,11 +5,13 @@ namespace Tests\Feature;
 use Illuminate\Redis\Connections\Connection;
 use PHPUnit\Framework\Attributes\Group;
 use Psr\Log\NullLogger;
+use Scheduler\Contracts\MutexInterface;
 use Scheduler\Infrastructure\Laravel\LaravelRedisMutex;
-use Tests\TestCase;
+use Symfony\Component\Process\Process;
+use Tests\Support\Contracts\MutexAdapterContract;
 
 #[Group('integration')]
-class RedisMutexIntegrationTest extends TestCase
+final class RedisMutexIntegrationTest extends MutexAdapterContract
 {
     private Connection $redis;
 
@@ -18,6 +20,7 @@ class RedisMutexIntegrationTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->prefix = 'test:scheduler:'.bin2hex(random_bytes(4)).':';
 
         try {
             $this->redis = $this->app->make('redis')->connection();
@@ -25,8 +28,6 @@ class RedisMutexIntegrationTest extends TestCase
         } catch (\Throwable $e) {
             $this->markTestSkipped('Redis not available for integration test: '.$e->getMessage());
         }
-
-        $this->prefix = 'test:scheduler:'.bin2hex(random_bytes(4)).':';
     }
 
     protected function tearDown(): void
@@ -44,65 +45,57 @@ class RedisMutexIntegrationTest extends TestCase
         parent::tearDown();
     }
 
-    public function test_two_mutex_clients_compete_for_same_lock_only_one_wins(): void
+    protected function createMutex(string $nodeId): MutexInterface
     {
-        $key = 'slot:fast-job:202612081000';
-        $mutexA = new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, 'app-1');
-        $mutexB = new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, 'app-2');
-
-        $leaseA = $mutexA->acquire($key, 30);
-        $leaseB = $mutexB->acquire($key, 30);
-
-        $this->assertNotNull($leaseA);
-        $this->assertNull($leaseB, 'Second contender must not acquire lock');
-        $this->assertNotSame('', $leaseA->token);
+        return new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, $nodeId);
     }
 
-    public function test_owner_can_release_and_then_other_can_acquire(): void
+    public function test_concurrent_processes_only_allow_one_owner_to_acquire_a_key(): void
     {
-        $key = 'overlap:slow-job';
-        $mutexA = new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, 'app-1');
-        $mutexB = new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, 'app-2');
+        $key = 'race:'.bin2hex(random_bytes(8));
+        $readyKey = $this->prefix.'race-ready:'.bin2hex(random_bytes(8));
+        $startKey = $this->prefix.'race-start:'.bin2hex(random_bytes(8));
+        $doneKey = $this->prefix.'race-done:'.bin2hex(random_bytes(8));
+        $worker = base_path('tests/Support/redis_mutex_contention_worker.php');
+        $processes = [];
 
-        $leaseA = $mutexA->acquire($key, 30);
-        $this->assertNotNull($leaseA);
-        $this->assertTrue($mutexA->release($leaseA));
+        try {
+            foreach (['race-node-1', 'race-node-2'] as $nodeId) {
+                $process = new Process([PHP_BINARY, $worker], base_path(), null, null, 15);
+                $process->start(null, [
+                    'SCHEDULER_TEST_READY_KEY' => $readyKey,
+                    'SCHEDULER_TEST_START_KEY' => $startKey,
+                    'SCHEDULER_TEST_DONE_KEY' => $doneKey,
+                    'SCHEDULER_TEST_LOCK_KEY' => $key,
+                    'SCHEDULER_TEST_LOCK_PREFIX' => $this->prefix,
+                    'SCHEDULER_TEST_NODE_ID' => $nodeId,
+                ]);
+                $processes[] = $process;
+            }
 
-        $leaseB = $mutexB->acquire($key, 30);
-        $this->assertNotNull($leaseB);
-        $this->assertSame('app-2', $leaseB->nodeId);
-    }
+            $deadline = microtime(true) + 10;
+            while ((int) $this->redis->get($readyKey) < 2 && microtime(true) < $deadline) {
+                usleep(10_000);
+            }
+            $this->assertSame(2, (int) $this->redis->get($readyKey), 'Both contenders should reach the barrier.');
 
-    public function test_expired_lock_can_be_acquired_by_other_owner(): void
-    {
-        $key = 'overlap:expire-job';
-        $mutexA = new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, 'app-1');
-        $mutexB = new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, 'app-2');
+            $this->redis->set($startKey, '1', 'EX', 15);
 
-        $leaseA = $mutexA->acquire($key, 1);
-        $this->assertNotNull($leaseA);
-        sleep(2);
+            $results = [];
+            foreach ($processes as $process) {
+                $process->wait();
+                $this->assertSame(0, $process->getExitCode(), $process->getErrorOutput());
+                $results[] = trim($process->getOutput());
+            }
 
-        $leaseB = $mutexB->acquire($key, 30);
-        $this->assertNotNull($leaseB, 'Expired lock must be acquirable');
-        $this->assertSame('app-2', $leaseB->nodeId);
-    }
-
-    public function test_old_owner_cannot_release_new_lock(): void
-    {
-        $key = 'overlap:stolen-safety';
-        $mutexA = new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, 'app-1');
-        $mutexB = new LaravelRedisMutex($this->redis, new NullLogger, $this->prefix, 'app-2');
-
-        $leaseA = $mutexA->acquire($key, 1);
-        $this->assertNotNull($leaseA);
-        sleep(2);
-
-        $leaseB = $mutexB->acquire($key, 30);
-        $this->assertNotNull($leaseB);
-
-        // Old owner tries to release after expiry + reacquire by B.
-        $this->assertFalse($mutexA->release($leaseA));
-        $this->assertSame($leaseB->token, $this->redis->get($this->prefix.$key));
+            $this->assertEqualsCanonicalizing(['acquired', 'contended'], $results);
+        } finally {
+            $this->redis->set($startKey, '1', 'EX', 15);
+            foreach ($processes as $process) {
+                if ($process->isRunning()) {
+                    $process->stop(1);
+                }
+            }
+        }
     }
 }
